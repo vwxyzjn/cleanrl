@@ -535,6 +535,8 @@ See [related docs](/rl-algorithms/ppo/#explanation-of-the-logged-metrics) for `p
 
 [ppo_atari_envpool.py](https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ppo_atari_envpool.py) uses a customized `RecordEpisodeStatistics` to work with envpool but has the same other implementation details as `ppo_atari.py` (see [related docs](/rl-algorithms/ppo/#implementation-details_1)).
 
+EnvPool's autoreset behavior can produce a reset-only step after an episode boundary: the action sampled from the terminal observation is discarded, and the step returns the reset observation. In this rollout, `dones[t]` marks that terminal-observation row. GAE is cut across both sides of the boundary, and reset-only rows are excluded from PPO's policy and entropy losses, advantage normalization, approximate KL, and clip-fraction calculations. The value loss still uses all rows.
+
 ### Experiment results
 
 To run benchmark experiments, see :material-github: [benchmark/ppo.sh](https://github.com/vwxyzjn/cleanrl/blob/master/benchmark/ppo.sh). Specifically, execute the following command:
