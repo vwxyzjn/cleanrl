@@ -149,6 +149,65 @@ class Agent(nn.Module):
         return action, probs.log_prob(action), probs.entropy(), self.critic(hidden)
 
 
+def compute_gae(rewards, dones, values, next_done, next_value, gamma, gae_lambda):
+    advantages = torch.zeros_like(rewards)
+    lastgaelam = torch.zeros_like(rewards[0])
+    next_value = next_value.reshape(-1)
+    for t in reversed(range(rewards.shape[0])):
+        # Stop traces when either the current or next observation is terminal.
+        if t == rewards.shape[0] - 1:
+            nextnonterminal = (~torch.logical_or(dones[t].bool(), next_done.bool())).to(rewards.dtype)
+            nextvalues = next_value
+        else:
+            nextnonterminal = (~torch.logical_or(dones[t].bool(), dones[t + 1].bool())).to(rewards.dtype)
+            nextvalues = values[t + 1]
+        delta = rewards[t] + gamma * nextvalues * nextnonterminal - values[t]
+        lastgaelam = delta + gamma * gae_lambda * nextnonterminal * lastgaelam
+        advantages[t] = lastgaelam
+    return advantages
+
+
+def get_valid_transition_mask(dones):
+    # `dones[t]` accompanies the observation whose sampled action EnvPool discards.
+    return ~dones.bool()
+
+
+def compute_policy_loss(ratio, entropy, advantages, valid_mask, clip_coef, norm_adv):
+    valid_mask = valid_mask.bool()
+    if not valid_mask.any():
+        return ratio.sum() * 0.0, entropy.sum() * 0.0
+
+    mb_advantages = advantages[valid_mask]
+    if norm_adv:
+        mb_advantages_std = mb_advantages.std() if mb_advantages.numel() > 1 else mb_advantages.new_zeros(())
+        mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages_std + 1e-8)
+
+    valid_ratio = ratio[valid_mask]
+    pg_loss1 = -mb_advantages * valid_ratio
+    pg_loss2 = -mb_advantages * torch.clamp(valid_ratio, 1 - clip_coef, 1 + clip_coef)
+    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+    entropy_loss = entropy[valid_mask].mean()
+    return pg_loss, entropy_loss
+
+
+def compute_policy_diagnostics(logratio, ratio, valid_mask, clip_coef):
+    valid_weights = valid_mask.to(logratio.dtype)
+    valid_count = valid_weights.sum().clamp_min(1.0)
+    old_approx_kl = (-logratio * valid_weights).sum() / valid_count
+    approx_kl = (((ratio - 1) - logratio) * valid_weights).sum() / valid_count
+    clipfrac = (((ratio - 1.0).abs() > clip_coef).float() * valid_weights).sum() / valid_count
+    return old_approx_kl, approx_kl, clipfrac
+
+
+def compute_value_loss(newvalue, oldvalue, returns, clip_coef, clip_vloss):
+    if clip_vloss:
+        v_loss_unclipped = (newvalue - returns) ** 2
+        v_clipped = oldvalue + torch.clamp(newvalue - oldvalue, -clip_coef, clip_coef)
+        v_loss_clipped = (v_clipped - returns) ** 2
+        return 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+    return 0.5 * ((newvalue - returns) ** 2).mean()
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
     args.batch_size = int(args.num_envs * args.num_steps)
@@ -249,17 +308,7 @@ if __name__ == "__main__":
         # bootstrap value if not done
         with torch.no_grad():
             next_value = agent.get_value(next_obs).reshape(1, -1)
-            advantages = torch.zeros_like(rewards).to(device)
-            lastgaelam = 0
-            for t in reversed(range(args.num_steps)):
-                if t == args.num_steps - 1:
-                    nextnonterminal = 1.0 - next_done
-                    nextvalues = next_value
-                else:
-                    nextnonterminal = 1.0 - dones[t + 1]
-                    nextvalues = values[t + 1]
-                delta = rewards[t] + args.gamma * nextvalues * nextnonterminal - values[t]
-                advantages[t] = lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
+            advantages = compute_gae(rewards, dones, values, next_done, next_value, args.gamma, args.gae_lambda)
             returns = advantages + values
 
         # flatten the batch
@@ -269,6 +318,7 @@ if __name__ == "__main__":
         b_advantages = advantages.reshape(-1)
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
+        b_valid = get_valid_transition_mask(dones).reshape(-1)
 
         # Optimizing the policy and value network
         b_inds = np.arange(args.batch_size)
@@ -282,38 +332,37 @@ if __name__ == "__main__":
                 _, newlogprob, entropy, newvalue = agent.get_action_and_value(b_obs[mb_inds], b_actions.long()[mb_inds])
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()
+                mb_valid = b_valid[mb_inds]
 
                 with torch.no_grad():
                     # calculate approx_kl http://joschu.net/blog/kl-approx.html
-                    old_approx_kl = (-logratio).mean()
-                    approx_kl = ((ratio - 1) - logratio).mean()
-                    clipfracs += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
+                    old_approx_kl, approx_kl, clipfrac = compute_policy_diagnostics(
+                        logratio,
+                        ratio,
+                        mb_valid,
+                        args.clip_coef,
+                    )
+                    clipfracs += [clipfrac.item()]
 
-                mb_advantages = b_advantages[mb_inds]
-                if args.norm_adv:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
-
-                # Policy loss
-                pg_loss1 = -mb_advantages * ratio
-                pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
-                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+                pg_loss, entropy_loss = compute_policy_loss(
+                    ratio,
+                    entropy,
+                    b_advantages[mb_inds],
+                    mb_valid,
+                    args.clip_coef,
+                    args.norm_adv,
+                )
 
                 # Value loss
                 newvalue = newvalue.view(-1)
-                if args.clip_vloss:
-                    v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
-                    v_clipped = b_values[mb_inds] + torch.clamp(
-                        newvalue - b_values[mb_inds],
-                        -args.clip_coef,
-                        args.clip_coef,
-                    )
-                    v_loss_clipped = (v_clipped - b_returns[mb_inds]) ** 2
-                    v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
-                    v_loss = 0.5 * v_loss_max.mean()
-                else:
-                    v_loss = 0.5 * ((newvalue - b_returns[mb_inds]) ** 2).mean()
+                v_loss = compute_value_loss(
+                    newvalue,
+                    b_values[mb_inds],
+                    b_returns[mb_inds],
+                    args.clip_coef,
+                    args.clip_vloss,
+                )
 
-                entropy_loss = entropy.mean()
                 loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
 
                 optimizer.zero_grad()
