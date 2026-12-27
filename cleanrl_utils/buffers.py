@@ -301,6 +301,7 @@ class ReplayBuffer(BaseBuffer):
                 "and handle_timeout_termination = True simultaneously."
             )
         self.optimize_memory_usage = optimize_memory_usage
+        self._truncated_next_obs: dict[tuple[int, int], np.ndarray] = {}
 
         self.observations = np.zeros((self.buffer_size, self.n_envs, *self.obs_shape), dtype=observation_space.dtype)
 
@@ -336,6 +337,10 @@ class ReplayBuffer(BaseBuffer):
                     f"replay buffer {total_memory_usage:.2f}GB > {mem_available:.2f}GB"
                 )
 
+    def reset(self) -> None:
+        super().reset()
+        self._truncated_next_obs.clear()
+
     def add(
         self,
         obs: np.ndarray,
@@ -343,7 +348,7 @@ class ReplayBuffer(BaseBuffer):
         action: np.ndarray,
         reward: np.ndarray,
         done: np.ndarray,
-        infos: list[dict[str, Any]],
+        infos: list[dict[str, Any]] | dict[str, np.ndarray],
     ) -> None:
         # Reshape needed when using multiple envs with discrete observations
         # as numpy cannot broadcast (n_discrete,) to (n_discrete, 1)
@@ -358,7 +363,19 @@ class ReplayBuffer(BaseBuffer):
         self.observations[self.pos] = np.array(obs)
 
         if self.optimize_memory_usage:
-            self.observations[(self.pos + 1) % self.buffer_size] = np.array(next_obs)
+            next_pos = (self.pos + 1) % self.buffer_size
+            self.observations[next_pos] = np.array(next_obs)
+            # The transition at next_pos is no longer sampleable.
+            if self._truncated_next_obs:
+                for env_idx in range(self.n_envs):
+                    self._truncated_next_obs.pop((next_pos, env_idx), None)
+
+            # Gymnasium autoresets overwrite this slot on the next add. CleanRL passes
+            # terminations as done, so only truncated episodes need a separate bootstrap frame.
+            if isinstance(infos, dict) and "_final_observation" in infos:
+                truncated = infos["_final_observation"] & np.logical_not(done)
+                for env_idx in np.flatnonzero(truncated):
+                    self._truncated_next_obs[self.pos, env_idx] = self.observations[next_pos, env_idx].copy()
         else:
             self.next_observations[self.pos] = np.array(next_obs)
 
@@ -400,6 +417,10 @@ class ReplayBuffer(BaseBuffer):
 
         if self.optimize_memory_usage:
             next_obs = self.observations[(batch_inds + 1) % self.buffer_size, env_indices, :]
+            if self._truncated_next_obs:
+                for row, key in enumerate(zip(batch_inds, env_indices)):
+                    if key in self._truncated_next_obs:
+                        next_obs[row] = self._truncated_next_obs[key]
         else:
             next_obs = self.next_observations[batch_inds, env_indices, :]
 
